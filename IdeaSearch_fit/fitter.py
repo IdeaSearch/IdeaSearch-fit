@@ -68,10 +68,6 @@ class IdeaSearchFitter:
             output_unit = output_unit,
         )
         
-        default_model = get_available_models()[0]
-        if auto_polisher is None: auto_polisher = default_model
-        if fuzzy_translator is None: fuzzy_translator = default_model
-        
         self._random_generator = default_rng(seed)
         
         self._optimization_method: Literal["L-BFGS-B", "differential-evolution"] = optimization_method
@@ -174,12 +170,9 @@ class IdeaSearchFitter:
             for index, best_param in enumerate(best_params):
                 best_params_msg += f"  param{index+1}: {best_param:.8g}"
                 
-            self._update_best_fit(
-                expression = idea,
-                best_params = best_params,
-                best_metric_value = best_metric_value,
-            )
-            
+            if not np.isfinite(best_metric_value) or best_metric_value < 0:
+                raise ValueError("Expected a finite nonnegative fit metric")
+
             metric_type = "reduced chi squared" \
                 if (self._error is not None) else "mean square error"
             
@@ -235,6 +228,11 @@ class IdeaSearchFitter:
                 info_dict = info_dict,
             )
             
+            self._update_best_fit(
+                expression = idea,
+                best_params = best_params,
+                best_metric_value = best_metric_value,
+            )
             return score, info
         
         except Exception as error:
@@ -247,7 +245,6 @@ class IdeaSearchFitter:
     )-> str:
         
         if not self._generate_fuzzy: return raw_response
-        assert self._fuzzy_translator is not None
         fuzzy = raw_response
 
         prologue_section_variable_string = ", ".join(
@@ -300,7 +297,7 @@ class IdeaSearchFitter:
         llm_response = get_answer(
             prompt = user_prompt,
             system_prompt = system_prompt,
-            model = self._fuzzy_translator,
+            model = self._resolve_model(self._fuzzy_translator, "generate_fuzzy"),
             temperature = 0.0,
         )
         
@@ -501,6 +498,17 @@ class IdeaSearchFitter:
             ))
             
             
+    @staticmethod
+    def _resolve_model(model: Optional[str], feature: str) -> str:
+        if model is not None:
+            return model
+        models = get_available_models()
+        if not models:
+            raise ValueError(
+                f"{feature} requires a model. Configure a model or disable {feature}."
+            )
+        return models[0]
+
     def _auto_polish(
         self,
     )-> None:
@@ -597,7 +605,7 @@ class IdeaSearchFitter:
         # utilize get_answer's check_and_accept feature
         _ = get_answer(
             prompt = prompt,
-            model = self._auto_polisher,
+            model = self._resolve_model(self._auto_polisher, "auto_polish"),
             system_prompt = system_prompt,
             temperature = 0.1,
             trial_num = 10,
@@ -1004,6 +1012,9 @@ class IdeaSearchFitter:
             
             return metric_value
         
+        if ansatz_param_num == 0:
+            return [], numeric_ansatz_user(ansatz.reduce_to_numeric_ansatz([]))
+
         natural_param_range = (-10.0, 10.0)
                 
         best_params, best_metric_value = ansatz.apply_to(
@@ -1038,20 +1049,30 @@ class IdeaSearchFitter:
         else:
             good = good_metric_value
             
-        baseline_score = 20.0
-        good_score = 80.0
-        
-        self._metric_mapper: Callable[[float], float] = \
-            lambda metric_value: \
-            min(100.0,
-                max(
-                    (good_score - baseline_score) * (np.log(baseline / metric_value)) / (np.log(baseline / good)) + baseline_score \
-                    if metric_mapping == "logarithm" else\
-                    (good_score - baseline_score) * ((baseline - metric_value) / (baseline - good)) + baseline_score,
-                    0.0
-                )
+        if metric_mapping not in ("linear", "logarithm"):
+            raise ValueError("metric_mapping must be linear or logarithm")
+        if not (np.isfinite(baseline) and np.isfinite(good)):
+            raise ValueError("Metric anchors must be finite")
+        if baseline == 0 and baseline_metric_value is None and good_metric_value is None:
+            # A perfect automatic baseline leaves no relative improvement to measure.
+            self._metric_mapper = lambda value: 100.0 if value == 0 else 0.0
+            return
+        if not 0 <= good < baseline or (metric_mapping == "logarithm" and good == 0):
+            raise ValueError(
+                "Require 0 <= good_metric_value < baseline_metric_value "
+                "and positive anchors for logarithmic scoring"
             )
 
+        def map_metric(value: float) -> float:
+            if metric_mapping == "logarithm":
+                if value == 0:
+                    return 100.0
+                fraction = (np.log(baseline) - np.log(value)) / (np.log(baseline) - np.log(good))
+            else:
+                fraction = (baseline - value) / (baseline - good)
+            return float(min(100.0, max(0.0, 20.0 + 60.0 * fraction)))
+
+        self._metric_mapper = map_metric
 
     def _update_best_fit(
         self,
